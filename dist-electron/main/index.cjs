@@ -579,7 +579,9 @@ async function openHttpConnectTunnel(proxyUrl, targetHost, targetPort, timeoutMs
   const proxyHost = proxyUrl.hostname;
   const proxyPort = Number(proxyUrl.port) || (isHttpsProxy ? 443 : 80);
   const headers = {
-    Host: `${targetHost}:${targetPort}`
+    Host: `${targetHost}:${targetPort}`,
+    "Proxy-Connection": "keep-alive",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
   };
   if (proxyUrl.username || proxyUrl.password) {
     const creds = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
@@ -600,12 +602,99 @@ async function openHttpConnectTunnel(proxyUrl, targetHost, targetPort, timeoutMs
         resolve(socket);
       } else {
         socket.destroy();
-        reject(new Error(`HTTP proxy rejected CONNECT tunnel (HTTP ${res.statusCode || "error"}).`));
+        if (res.statusCode === 407) {
+          reject(new Error("HTTP proxy requires authentication (HTTP 407). Add username:password@ to the proxy URL."));
+        } else {
+          reject(new Error(`HTTP proxy rejected CONNECT tunnel (HTTP ${res.statusCode || "error"}).`));
+        }
       }
     });
     req.once("timeout", () => {
       req.destroy();
       reject(new Error(`Timed out connecting to HTTP proxy at ${proxyHost}:${proxyPort}.`));
+    });
+    req.once("error", (err) => {
+      reject(new Error(`HTTP proxy connection failed: ${err.message}`));
+    });
+    req.end();
+  });
+}
+var HTTP_PROXY_FALLBACK_ENDPOINTS = [
+  {
+    url: "http://ip-api.com/json/?fields=status,message,country,countryCode,city,isp,query",
+    parse: (j) => ({
+      ip: j.status === "success" && typeof j.query === "string" ? j.query : null,
+      country: typeof j.country === "string" ? j.country : null,
+      countryCode: typeof j.countryCode === "string" ? j.countryCode : null,
+      city: typeof j.city === "string" ? j.city : null,
+      isp: typeof j.isp === "string" ? j.isp : null
+    })
+  },
+  {
+    url: "http://api.ipify.org?format=json",
+    parse: (j) => ({
+      ip: typeof j.ip === "string" ? j.ip : null,
+      country: null,
+      countryCode: null,
+      city: null,
+      isp: null
+    })
+  }
+];
+function fetchJsonViaPlainHttpProxy(proxyUrl, targetUrl, timeoutMs) {
+  const isHttpsProxy = proxyUrl.protocol.toLowerCase() === "https:";
+  const proxyHost = proxyUrl.hostname;
+  const proxyPort = Number(proxyUrl.port) || (isHttpsProxy ? 443 : 80);
+  const headers = {
+    Host: targetUrl.hostname,
+    Accept: "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    Connection: "close"
+  };
+  if (proxyUrl.username || proxyUrl.password) {
+    const creds = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
+    headers["Proxy-Authorization"] = `Basic ${Buffer.from(creds, "utf8").toString("base64")}`;
+  }
+  return new Promise((resolve, reject) => {
+    const requester = isHttpsProxy ? import_node_https.default.request : import_node_http.default.request;
+    const req = requester(
+      {
+        host: proxyHost,
+        port: proxyPort,
+        method: "GET",
+        path: targetUrl.toString(),
+        headers,
+        timeout: timeoutMs
+      },
+      (res) => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          if (res.statusCode === 407) {
+            reject(new Error("HTTP proxy requires authentication (HTTP 407). Add username:password@ to the proxy URL."));
+          } else {
+            reject(new Error(`HTTP proxy returned HTTP ${res.statusCode || 0}.`));
+          }
+          return;
+        }
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          data += chunk;
+          if (data.length > 256 * 1024) {
+            req.destroy(new Error("Response too large."));
+          }
+        });
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(data));
+          } catch {
+            reject(new Error("Invalid JSON returned through HTTP proxy."));
+          }
+        });
+      }
+    );
+    req.once("timeout", () => {
+      req.destroy(new Error(`Timed out connecting to HTTP proxy at ${proxyHost}:${proxyPort}.`));
     });
     req.once("error", (err) => {
       reject(new Error(`HTTP proxy connection failed: ${err.message}`));
@@ -821,6 +910,44 @@ async function checkCurrentPublicIp(options) {
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  if (parsedProxy) {
+    const proto = parsedProxy.protocol.toLowerCase();
+    if (proto === "http:" || proto === "https:") {
+      for (const endpoint of HTTP_PROXY_FALLBACK_ENDPOINTS) {
+        const targetUrl = new URL(endpoint.url);
+        try {
+          const json = await fetchJsonViaPlainHttpProxy(parsedProxy, targetUrl, timeoutMs);
+          const info = endpoint.parse(json);
+          if (info.ip) {
+            return {
+              ok: true,
+              ip: info.ip,
+              country: info.country,
+              countryCode: info.countryCode,
+              city: info.city,
+              isp: info.isp,
+              latencyMs: Date.now() - startedAt,
+              viaProxy: true,
+              proxyName: options.proxyName || null,
+              proxyUrlMasked: maskProxyUrl(rawProxy),
+              error: null,
+              checkedAt
+            };
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+  }
+  if (/ECONNRESET/i.test(lastError) && viaProxy && parsedProxy) {
+    const proto = parsedProxy.protocol.toLowerCase();
+    if (proto === "http:") {
+      lastError = "Proxy dropped the connection (read ECONNRESET). The server may be offline, blocking the request, expecting socks5:// instead of http://, or requiring https:// / username:password@.";
+    } else {
+      lastError = "Proxy dropped the connection (read ECONNRESET). Check that the proxy is online, uses the correct protocol (http:// vs socks5://), and includes valid credentials if required.";
     }
   }
   return {
@@ -4353,7 +4480,10 @@ var YtDlpExtractor = class {
   getNetworkAndSiteArgs(url, settings, overrideProxyUrl) {
     const args = [];
     const resolvedUserProxy = resolveEffectiveProxy(settings);
-    const effectiveProxy = resolvedUserProxy.url || overrideProxyUrl || "";
+    let effectiveProxy = resolvedUserProxy.url || overrideProxyUrl || "";
+    if (/^socks5:\/\//i.test(effectiveProxy)) {
+      effectiveProxy = effectiveProxy.replace(/^socks5:\/\//i, "socks5h://");
+    }
     if (effectiveProxy) {
       args.push("--proxy", effectiveProxy);
     }
@@ -4542,7 +4672,8 @@ var YtDlpExtractor = class {
           );
         }
       } else {
-        const isNetworkTimeoutOrRefused = lower.includes("timed out") || lower.includes("connection reset") || lower.includes("connection refused") || lower.includes("10061") || lower.includes("unreachable") || lower.includes("getaddrinfo") || lower.includes("ssl") || lower.includes("451") || lower.includes("geo") || lower.includes("502");
+        const isDnsResolutionError = lower.includes("could not resolve host") || lower.includes("misformatted dns") || lower.includes("curl: (6)") || lower.includes("name or service not known") || lower.includes("temporary failure in name resolution") || lower.includes("getaddrinfo");
+        const isNetworkTimeoutOrRefused = isDnsResolutionError || lower.includes("timed out") || lower.includes("connection reset") || lower.includes("connection refused") || lower.includes("10061") || lower.includes("unreachable") || lower.includes("transporterror") || lower.includes("ssl") || lower.includes("451") || lower.includes("geo") || lower.includes("502");
         if (isNetworkTimeoutOrRefused && !hasUserProxy && !winningProxyUrl) {
           try {
             const dohProxy = await sharedLocalDohProxy.ensureStarted();
@@ -4561,10 +4692,18 @@ var YtDlpExtractor = class {
           }
         }
         if (!result) {
+          if (isDnsResolutionError && hasUserProxy) {
+            throw new AppError(
+              "NETWORK_FAILURE" /* NETWORK_FAILURE */,
+              "DNS lookup failed for this domain. If you are using a SOCKS5 proxy, switch its URL prefix from socks5:// to socks5h:// (or test your proxy IP in Unblock / Proxy) so DNS resolves through the proxy instead of your ISP.",
+              rawStderr,
+              true
+            );
+          }
           if (isNetworkTimeoutOrRefused && !hasUserProxy) {
             throw new AppError(
               "NETWORK_FAILURE" /* NETWORK_FAILURE */,
-              'Could not reach the source website even after bypassing ISP DNS via DNS-over-HTTPS (your ISP may also be blocking the server IP directly, such as Bilibili in Pakistan). Click "Unblock / Proxy" under the URL bar to enter an HTTP or SOCKS5 proxy (e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080).',
+              'Could not reach the source website even after bypassing ISP DNS via DNS-over-HTTPS (your ISP may be blocking this domain or IP directly). Open "Unblock / Proxy" above to enable a working HTTP or SOCKS5 proxy (use socks5h:// for remote DNS).',
               rawStderr,
               true
             );

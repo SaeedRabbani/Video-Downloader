@@ -311,7 +311,13 @@ export class YtDlpExtractor implements ExtractorContract {
     const args: string[] = [];
 
     const resolvedUserProxy = resolveEffectiveProxy(settings);
-    const effectiveProxy = resolvedUserProxy.url || overrideProxyUrl || '';
+    let effectiveProxy = resolvedUserProxy.url || overrideProxyUrl || '';
+
+    // Upgrade socks5:// to socks5h:// so DNS resolves remotely through the proxy
+    // rather than failing on a blocked/poisoned local ISP DNS server.
+    if (/^socks5:\/\//i.test(effectiveProxy)) {
+      effectiveProxy = effectiveProxy.replace(/^socks5:\/\//i, 'socks5h://');
+    }
 
     if (effectiveProxy) {
       args.push('--proxy', effectiveProxy);
@@ -559,13 +565,22 @@ export class YtDlpExtractor implements ExtractorContract {
           );
         }
       } else {
+        const isDnsResolutionError =
+          lower.includes('could not resolve host') ||
+          lower.includes('misformatted dns') ||
+          lower.includes('curl: (6)') ||
+          lower.includes('name or service not known') ||
+          lower.includes('temporary failure in name resolution') ||
+          lower.includes('getaddrinfo');
+
         const isNetworkTimeoutOrRefused =
+          isDnsResolutionError ||
           lower.includes('timed out') ||
           lower.includes('connection reset') ||
           lower.includes('connection refused') ||
           lower.includes('10061') ||
           lower.includes('unreachable') ||
-          lower.includes('getaddrinfo') ||
+          lower.includes('transporterror') ||
           lower.includes('ssl') ||
           lower.includes('451') ||
           lower.includes('geo') ||
@@ -592,10 +607,18 @@ export class YtDlpExtractor implements ExtractorContract {
         }
 
         if (!result) {
+          if (isDnsResolutionError && hasUserProxy) {
+            throw new AppError(
+              ErrorCode.NETWORK_FAILURE,
+              'DNS lookup failed for this domain. If you are using a SOCKS5 proxy, switch its URL prefix from socks5:// to socks5h:// (or test your proxy IP in Unblock / Proxy) so DNS resolves through the proxy instead of your ISP.',
+              rawStderr,
+              true
+            );
+          }
           if (isNetworkTimeoutOrRefused && !hasUserProxy) {
             throw new AppError(
               ErrorCode.NETWORK_FAILURE,
-              'Could not reach the source website even after bypassing ISP DNS via DNS-over-HTTPS (your ISP may also be blocking the server IP directly, such as Bilibili in Pakistan). Click "Unblock / Proxy" under the URL bar to enter an HTTP or SOCKS5 proxy (e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080).',
+              'Could not reach the source website even after bypassing ISP DNS via DNS-over-HTTPS (your ISP may be blocking this domain or IP directly). Open "Unblock / Proxy" above to enable a working HTTP or SOCKS5 proxy (use socks5h:// for remote DNS).',
               rawStderr,
               true
             );
