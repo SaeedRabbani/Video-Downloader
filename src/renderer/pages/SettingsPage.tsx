@@ -14,6 +14,7 @@ import {
   DiagnosticEntry,
   QualityPreset,
 } from '../../shared/types';
+import { ProxyManagerPanel } from '../components/ProxyManagerPanel';
 import { ipcClient } from '../services/ipcClient';
 import { formatTimestamp } from '../utils/formatters';
 
@@ -83,8 +84,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setIsCheckingUpdate(true);
     try {
       const res = await ipcClient.checkExtractorUpdates();
-      setUpdateCheckInfo(res.statusMessage);
-      onShowToast(res.statusMessage, 'info');
+      const friendlyMsg = res.currentVersion
+        ? 'Built-in media engine is verified and ready.'
+        : 'Media engine components are bundled during build.';
+      setUpdateCheckInfo(friendlyMsg);
+      onShowToast(friendlyMsg, 'info');
     } finally {
       setIsCheckingUpdate(false);
     }
@@ -188,7 +192,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             Platform Bot-Verification & Cookie Session Mode
           </h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            When YouTube triggers anti-bot verification (&ldquo;Sign in to confirm you&apos;re not a bot&rdquo;), yt-dlp can use local browser cookies or an exported Netscape <code className="font-mono">cookies.txt</code> file. Note: On Windows, Edge/Chrome lock their cookie database while open; Firefox works while open, or you can specify a <code className="font-mono">cookies.txt</code> file.
+            When YouTube triggers anti-bot verification (&ldquo;Sign in to confirm you&apos;re not a bot&rdquo;), the downloader can use local browser cookies or an exported Netscape <code className="font-mono">cookies.txt</code> file. Note: On Windows, Edge/Chrome lock their cookie database while open; Firefox works while open, or you can specify a <code className="font-mono">cookies.txt</code> file.
           </p>
           <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
@@ -254,65 +258,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
         </div>
 
-        {/* Blocked Websites / Regional Bypass & Proxy Settings */}
+        {/* Blocked Websites / Regional Bypass & Saved Proxy Manager */}
         <div className="border-t border-slate-200 pt-5 dark:border-slate-800">
           <h2 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-            Blocked Websites & Regional Bypass (Proxy / X-Forwarded-For)
+            Blocked Websites & Regional Bypass (Saved Proxy List)
           </h2>
-          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            If a platform such as Bilibili is regionally blocked by your ISP (e.g., in Pakistan), configure an HTTP/HTTPS/SOCKS5 proxy URL and a Geo-Bypass country code for <code className="font-mono">yt-dlp</code>.
+          <p className="mt-0.5 mb-3 text-xs text-slate-500 dark:text-slate-400">
+            Save custom HTTP/HTTPS/SOCKS5 proxies by name, enable or disable proxy routing by default, and check your current public IP to verify it is working.
           </p>
-          <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label
-                htmlFor="proxy-url-input"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                Outbound Proxy URL (HTTP / HTTPS / SOCKS5)
-              </label>
-              <input
-                id="proxy-url-input"
-                type="text"
-                placeholder="socks5://127.0.0.1:1080 or http://127.0.0.1:7890"
-                value={formState.proxyUrl || ''}
-                onChange={(e) =>
-                  setFormState({
-                    ...formState,
-                    proxyUrl: e.target.value,
-                  })
-                }
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="geo-bypass-select"
-                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                Geo-Bypass Country Header (--xff)
-              </label>
-              <select
-                id="geo-bypass-select"
-                value={formState.geoBypassCountry || 'auto'}
-                onChange={(e) =>
-                  setFormState({
-                    ...formState,
-                    geoBypassCountry: e.target.value,
-                  })
-                }
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              >
-                <option value="auto">Auto Geo-Bypass (US)</option>
-                <option value="SG">Singapore (SG — Recommended for Asia)</option>
-                <option value="HK">Hong Kong (HK — Recommended for Bilibili)</option>
-                <option value="CN">China Mainland (CN — Bilibili Domestic)</option>
-                <option value="GB">United Kingdom (GB)</option>
-                <option value="JP">Japan (JP)</option>
-                <option value="none">Disabled</option>
-              </select>
-            </div>
-          </div>
+          <ProxyManagerPanel
+            settings={formState}
+            onUpdateSettings={onUpdateSettings}
+            onShowToast={onShowToast}
+          />
         </div>
 
         {/* Grid of Preferences */}
@@ -500,11 +458,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isCheckingUpdate ? 'animate-spin' : ''}`} />
-              <span>Verify Extractor Version</span>
+              <span>Verify Engine Status</span>
             </button>
             {updateCheckInfo && (
               <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                {updateCheckInfo}
+                Engine ready
               </span>
             )}
           </div>

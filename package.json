@@ -57,6 +57,15 @@
       "public/logo.svg",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "resources/binaries",
+        "to": "binaries",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
     "win": {
       "icon": "public/icon.ico",
       "target": [

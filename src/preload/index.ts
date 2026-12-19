@@ -5,6 +5,7 @@ import {
   BulkQueueRequest,
   DownloadProgressEvent,
   FormatSelectionRequest,
+  PublicIpCheckRequest,
 } from '../shared/types';
 import { ElectronPreloadApi } from './api';
 
@@ -35,6 +36,8 @@ const electronAPI: ElectronPreloadApi = {
   getSettings: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SETTINGS),
   updateSettings: (partial: Partial<AppSettings>) =>
     ipcRenderer.invoke(IPC_CHANNELS.UPDATE_SETTINGS, partial),
+  checkPublicIp: (request?: PublicIpCheckRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CHECK_PUBLIC_IP, request),
   getBinaryStatus: () => ipcRenderer.invoke(IPC_CHANNELS.GET_BINARY_STATUS),
   checkExtractorUpdates: () => ipcRenderer.invoke(IPC_CHANNELS.CHECK_EXTRACTOR_UPDATES),
   getDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.GET_DIAGNOSTICS),

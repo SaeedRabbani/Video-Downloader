@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { AppBackendContainer } from './src/main/services/appContainer';
+import { checkCurrentPublicIp } from './src/main/services/proxyIpChecker';
 import { AppError, ErrorCode } from './src/shared/errors/taxonomy';
-import { validatePartialSettings } from './src/shared/schemas/validation';
+import { resolveEffectiveProxy, validatePartialSettings } from './src/shared/schemas/validation';
 import {
   BulkQueueRequest,
   DownloadProgressEvent,
   FormatSelectionRequest,
+  PublicIpCheckRequest,
 } from './src/shared/types';
 
 async function startServer() {
@@ -237,6 +239,28 @@ async function startServer() {
         );
       }
       return container.repositories.updateSettings(validated);
+    })
+  );
+
+  app.post(
+    '/api/proxy/check-ip',
+    wrapRoute(async (req) => {
+      const payload = (req.body || {}) as PublicIpCheckRequest;
+      const mode = payload.mode || (payload.proxyUrl ? 'custom' : 'active');
+      if (mode === 'direct') {
+        return await checkCurrentPublicIp({ proxyUrl: null, proxyName: null });
+      }
+      if (mode === 'custom' && typeof payload.proxyUrl === 'string' && payload.proxyUrl.trim()) {
+        return await checkCurrentPublicIp({
+          proxyUrl: payload.proxyUrl.trim(),
+          proxyName: typeof payload.proxyName === 'string' ? payload.proxyName.trim() : null,
+        });
+      }
+      const active = resolveEffectiveProxy(container.repositories.getSettings());
+      return await checkCurrentPublicIp({
+        proxyUrl: active.url || null,
+        proxyName: active.name,
+      });
     })
   );
 

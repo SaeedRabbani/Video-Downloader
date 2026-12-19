@@ -3,6 +3,7 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AppError, classifyStderrError, ErrorCode } from '../../shared/errors/taxonomy';
+import { resolveEffectiveProxy } from '../../shared/schemas/validation';
 import {
   AnalyzeOptions,
   AppSettings,
@@ -309,10 +310,8 @@ export class YtDlpExtractor implements ExtractorContract {
   ): string[] {
     const args: string[] = [];
 
-    const effectiveProxy =
-      settings?.proxyUrl && settings.proxyUrl.trim()
-        ? settings.proxyUrl.trim()
-        : overrideProxyUrl || '';
+    const resolvedUserProxy = resolveEffectiveProxy(settings);
+    const effectiveProxy = resolvedUserProxy.url || overrideProxyUrl || '';
 
     if (effectiveProxy) {
       args.push('--proxy', effectiveProxy);
@@ -474,7 +473,7 @@ export class YtDlpExtractor implements ExtractorContract {
     let winningProxyUrl: string | null = null;
     let authDiagnosticNote: string | null = null;
 
-    const hasUserProxy = Boolean(settings?.proxyUrl && settings.proxyUrl.trim());
+    const hasUserProxy = Boolean(resolveEffectiveProxy(settings).url);
     if (!hasUserProxy && (await this.isHostDnsPoisonedOrFiltered(url))) {
       winningProxyUrl = await sharedLocalDohProxy.ensureStarted();
       if (winningProxyUrl) {

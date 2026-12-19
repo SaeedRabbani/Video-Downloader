@@ -147,6 +147,36 @@ export interface HistoryRecord {
 
 export type BrowserCookieSource = 'auto' | 'none' | 'firefox' | 'edge' | 'chrome' | 'brave';
 
+export interface SavedProxyProfile {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface PublicIpCheckRequest {
+  proxyUrl?: string;
+  proxyName?: string;
+  mode?: 'active' | 'custom' | 'direct';
+}
+
+export interface PublicIpCheckResult {
+  ok: boolean;
+  ip: string | null;
+  country: string | null;
+  countryCode: string | null;
+  city: string | null;
+  isp: string | null;
+  latencyMs: number;
+  viaProxy: boolean;
+  proxyName: string | null;
+  proxyUrlMasked: string | null;
+  error: string | null;
+  checkedAt: string;
+}
+
 export interface AppSettings {
   defaultDownloadDir: string;
   defaultResolution: QualityPreset;
@@ -161,6 +191,9 @@ export interface AppSettings {
   overwriteExistingFiles: boolean;
   cookiesFromBrowser: BrowserCookieSource;
   cookiesFilePath: string;
+  proxyEnabled: boolean;
+  activeProxyId: string | null;
+  savedProxies: SavedProxyProfile[];
   proxyUrl: string;
   geoBypassCountry: string;
 }

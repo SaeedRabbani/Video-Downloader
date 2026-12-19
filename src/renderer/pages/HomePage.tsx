@@ -9,7 +9,6 @@ import {
   Film,
   Layers,
   GlobeLock,
-  Check,
   Play,
 } from 'lucide-react';
 import {
@@ -23,8 +22,10 @@ import {
   QualityPreset,
   SampleTestSource,
 } from '../../shared/types';
+import { resolveEffectiveProxy } from '../../shared/schemas/validation';
 import { AnalysisPanel } from '../components/AnalysisPanel';
 import { DownloadCard } from '../components/DownloadCard';
+import { ProxyManagerPanel } from '../components/ProxyManagerPanel';
 
 interface HomePageProps {
   urlInput: string;
@@ -121,10 +122,6 @@ export const HomePage: React.FC<HomePageProps> = ({
 
   // Blocked Websites / Regional Proxy drawer state
   const [showUnblockBar, setShowUnblockBar] = useState<boolean>(false);
-  const [proxyDraft, setProxyDraft] = useState<string>(settings?.proxyUrl || '');
-  const [geoCountryDraft, setGeoCountryDraft] = useState<string>(
-    settings?.geoBypassCountry || 'auto'
-  );
 
   // Filter ONLY currently active/paused/downloading jobs (never show completed/downloaded files here)
   const activeDownloadingJobs = useMemo(() => {
@@ -244,16 +241,9 @@ export const HomePage: React.FC<HomePageProps> = ({
     }
   };
 
-  const handleSaveUnblockConfig = async () => {
-    await onUpdateSettings({
-      proxyUrl: proxyDraft.trim(),
-      geoBypassCountry: geoCountryDraft,
-    });
-    setShowUnblockBar(false);
-  };
-
+  const effectiveProxy = useMemo(() => resolveEffectiveProxy(settings), [settings]);
   const hasActiveProxyOrGeo = Boolean(
-    (settings?.proxyUrl && settings.proxyUrl.trim()) ||
+    effectiveProxy.url ||
       (settings?.geoBypassCountry &&
         settings.geoBypassCountry !== 'auto' &&
         settings.geoBypassCountry !== 'none')
@@ -342,11 +332,7 @@ export const HomePage: React.FC<HomePageProps> = ({
             {/* Blocked Websites / Proxy & Regional Bypass Toggle */}
             <button
               type="button"
-              onClick={() => {
-                setProxyDraft(settings?.proxyUrl || '');
-                setGeoCountryDraft(settings?.geoBypassCountry || 'auto');
-                setShowUnblockBar((prev) => !prev);
-              }}
+              onClick={() => setShowUnblockBar((prev) => !prev)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                 hasActiveProxyOrGeo || showUnblockBar
                   ? 'border-sky-500 bg-sky-50 text-sky-700 dark:border-sky-500/70 dark:bg-sky-950/50 dark:text-sky-300'
@@ -355,76 +341,26 @@ export const HomePage: React.FC<HomePageProps> = ({
             >
               <GlobeLock className="h-3.5 w-3.5 text-sky-500" />
               <span>
-                {hasActiveProxyOrGeo
-                  ? `Unblock Active (${settings?.proxyUrl ? 'Proxy' : settings?.geoBypassCountry})`
+                {effectiveProxy.url
+                  ? `Proxy On (${effectiveProxy.name || 'Custom'})`
+                  : hasActiveProxyOrGeo
+                  ? `Unblock Active (${settings?.geoBypassCountry})`
                   : 'Unblock / Proxy (Bilibili & Blocked Sites)'}
               </span>
             </button>
           </div>
         </div>
 
-        {/* Collapsible Unblock / Regional Proxy Configuration Bar */}
-        {showUnblockBar && (
+        {/* Collapsible Unblock / Saved Proxy Manager & IP Check Bar */}
+        {showUnblockBar && settings && (
           <div className="mt-3 rounded-lg border border-sky-200 bg-sky-50/50 p-3 dark:border-sky-900/50 dark:bg-slate-950">
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
-              <div className="flex-1">
-                <label
-                  htmlFor="home-proxy-input"
-                  className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300"
-                >
-                  HTTP / SOCKS5 Proxy for Blocked Websites (e.g., Bilibili in Pakistan)
-                </label>
-                <input
-                  id="home-proxy-input"
-                  type="text"
-                  value={proxyDraft}
-                  onChange={(e) => setProxyDraft(e.target.value)}
-                  placeholder="socks5://127.0.0.1:1080 or http://127.0.0.1:7890 (leave empty for direct)"
-                  className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                />
-              </div>
-
-              <div className="w-full lg:w-56">
-                <label
-                  htmlFor="home-geo-select"
-                  className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300"
-                >
-                  Geo-Bypass Region (X-Forwarded-For)
-                </label>
-                <select
-                  id="home-geo-select"
-                  value={geoCountryDraft}
-                  onChange={(e) => setGeoCountryDraft(e.target.value)}
-                  className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                >
-                  <option value="auto">Auto Geo-Bypass (US)</option>
-                  <option value="SG">Singapore (SG — Fast Asia)</option>
-                  <option value="HK">Hong Kong (HK — Bilibili/Asia)</option>
-                  <option value="CN">China Mainland (CN — Bilibili)</option>
-                  <option value="GB">United Kingdom (GB)</option>
-                  <option value="JP">Japan (JP)</option>
-                  <option value="none">Disabled</option>
-                </select>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void handleSaveUnblockConfig()}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
-                >
-                  <Check className="h-3.5 w-3.5" />
-                  <span>Save Unblock Settings</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowUnblockBar(false)}
-                  className="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
-                >
-                  Close
-                </button>
-              </div>
-            </div>
+            <ProxyManagerPanel
+              settings={settings}
+              onUpdateSettings={onUpdateSettings}
+              onClose={() => setShowUnblockBar(false)}
+              onShowToast={onShowToast}
+              compact
+            />
           </div>
         )}
 

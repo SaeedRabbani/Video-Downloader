@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AppError, ErrorCode } from '../../shared/errors/taxonomy';
 import { IPC_CHANNELS } from '../../shared/events/channels';
-import { validatePartialSettings } from '../../shared/schemas/validation';
-import { BulkQueueRequest, FormatSelectionRequest } from '../../shared/types';
+import { resolveEffectiveProxy, validatePartialSettings } from '../../shared/schemas/validation';
+import { BulkQueueRequest, FormatSelectionRequest, PublicIpCheckRequest } from '../../shared/types';
 import { AppBackendContainer } from '../services/appContainer';
+import { checkCurrentPublicIp } from '../services/proxyIpChecker';
 import { validateIpcSender } from './senderValidation';
 
 export function registerElectronIpcHandlers(
@@ -193,6 +194,24 @@ export function registerElectronIpcHandlers(
       );
     }
     return container.repositories.updateSettings(validated);
+  });
+
+  handleSecure(IPC_CHANNELS.CHECK_PUBLIC_IP, async (payload?: PublicIpCheckRequest) => {
+    const mode = payload?.mode || (payload?.proxyUrl ? 'custom' : 'active');
+    if (mode === 'direct') {
+      return await checkCurrentPublicIp({ proxyUrl: null, proxyName: null });
+    }
+    if (mode === 'custom' && payload?.proxyUrl) {
+      return await checkCurrentPublicIp({
+        proxyUrl: payload.proxyUrl,
+        proxyName: payload.proxyName || null,
+      });
+    }
+    const active = resolveEffectiveProxy(container.repositories.getSettings());
+    return await checkCurrentPublicIp({
+      proxyUrl: active.url || null,
+      proxyName: active.name,
+    });
   });
 
   handleSecure(IPC_CHANNELS.GET_BINARY_STATUS, async () => {

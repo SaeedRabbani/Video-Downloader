@@ -89,9 +89,9 @@ export const DownloadCard: React.FC<DownloadCardProps> = ({
       case 'paused':
         return 'Paused';
       case 'merging':
-        return 'Merging Streams (FFmpeg)';
+        return 'Merging Streams';
       case 'converting':
-        return 'Converting Media (FFmpeg)';
+        return 'Converting Media';
       case 'completed':
         return 'Completed';
       case 'cancelling':

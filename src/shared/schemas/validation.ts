@@ -114,6 +114,71 @@ export function validateBulkQueueInput(raw: unknown): BulkQueueRequest {
   };
 }
 
+export const PROXY_URL_REGEX = /^(https?|socks4|socks5|socks5h):\/\/[^\s]+$/i;
+
+export function isValidProxyUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || !PROXY_URL_REGEX.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (
+      proto !== 'http:' &&
+      proto !== 'https:' &&
+      proto !== 'socks4:' &&
+      proto !== 'socks5:' &&
+      proto !== 'socks5h:'
+    ) {
+      return false;
+    }
+    if (!parsed.hostname) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function maskProxyUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) {
+      parsed.username = parsed.username ? '***' : '';
+      parsed.password = parsed.password ? '***' : '';
+    }
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    return raw.replace(/:\/\/[^/@]+@/, '://***:***@');
+  }
+}
+
+export function resolveEffectiveProxy(
+  settings?: Partial<AppSettings> | null
+): { url: string; name: string | null } {
+  if (!settings) return { url: '', name: null };
+  // Explicit master disable switch: when proxyEnabled is explicitly false, do not route through proxy
+  if (settings.proxyEnabled === false) {
+    return { url: '', name: null };
+  }
+  const list = Array.isArray(settings.savedProxies) ? settings.savedProxies : [];
+  if (settings.activeProxyId) {
+    const active = list.find((p) => p.id === settings.activeProxyId && p.enabled);
+    if (active && isValidProxyUrl(active.url)) {
+      return { url: active.url.trim(), name: active.name };
+    }
+  }
+  const defaultEnabled = list.find((p) => p.isDefault && p.enabled);
+  if (defaultEnabled && isValidProxyUrl(defaultEnabled.url)) {
+    return { url: defaultEnabled.url.trim(), name: defaultEnabled.name };
+  }
+  if (typeof settings.proxyUrl === 'string' && settings.proxyUrl.trim()) {
+    const trimmed = settings.proxyUrl.trim();
+    if (isValidProxyUrl(trimmed)) {
+      return { url: trimmed, name: null };
+    }
+  }
+  return { url: '', name: null };
+}
+
 export function validatePartialSettings(raw: unknown): Partial<AppSettings> {
   if (!raw || typeof raw !== 'object') {
     return {};
@@ -175,12 +240,58 @@ export function validatePartialSettings(raw: unknown): Partial<AppSettings> {
   if (typeof input.cookiesFilePath === 'string') {
     validated.cookiesFilePath = input.cookiesFilePath.trim();
   }
+  if (typeof input.proxyEnabled === 'boolean') {
+    validated.proxyEnabled = input.proxyEnabled;
+  }
+  if (input.activeProxyId === null || typeof input.activeProxyId === 'string') {
+    validated.activeProxyId =
+      typeof input.activeProxyId === 'string' && input.activeProxyId.trim()
+        ? input.activeProxyId.trim().slice(0, 64)
+        : null;
+  }
+  if (Array.isArray(input.savedProxies)) {
+    const seenIds = new Set<string>();
+    const cleanList = input.savedProxies
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => {
+        const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+        if (!isValidProxyUrl(rawUrl)) return null;
+        const rawId =
+          typeof item.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(item.id.trim())
+            ? item.id.trim()
+            : `proxy_${Date.now()}_${idx}`;
+        if (seenIds.has(rawId)) return null;
+        seenIds.add(rawId);
+        const rawName = typeof item.name === 'string' ? item.name.trim().slice(0, 64) : '';
+        const name = rawName || maskProxyUrl(rawUrl);
+        return {
+          id: rawId,
+          name,
+          url: rawUrl,
+          enabled: item.enabled !== false,
+          isDefault: Boolean(item.isDefault),
+          createdAt:
+            typeof item.createdAt === 'string' && item.createdAt.trim()
+              ? item.createdAt.trim()
+              : new Date().toISOString(),
+        };
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null)
+      .slice(0, 50);
+
+    // Ensure at most one proxy is flagged as default
+    let seenDefault = false;
+    validated.savedProxies = cleanList.map((p) => {
+      if (p.isDefault && !seenDefault) {
+        seenDefault = true;
+        return p;
+      }
+      return p.isDefault ? { ...p, isDefault: false } : p;
+    });
+  }
   if (typeof input.proxyUrl === 'string') {
     const trimmedProxy = input.proxyUrl.trim();
-    if (
-      trimmedProxy === '' ||
-      /^(https?|socks4|socks5|socks5h):\/\/[^\s]+$/i.test(trimmedProxy)
-    ) {
+    if (trimmedProxy === '' || isValidProxyUrl(trimmedProxy)) {
       validated.proxyUrl = trimmedProxy;
     }
   }

@@ -29,6 +29,9 @@ export class StorageRepositories {
       overwriteExistingFiles: false,
       cookiesFromBrowser: 'auto',
       cookiesFilePath: '',
+      proxyEnabled: false,
+      activeProxyId: null,
+      savedProxies: [],
       proxyUrl: '',
       geoBypassCountry: 'auto',
     };
@@ -47,7 +50,29 @@ export class StorageRepositories {
         // Ignore corrupted setting value
       }
     }
-    return merged as unknown as AppSettings;
+    const settings = merged as unknown as AppSettings;
+    if (!Array.isArray(settings.savedProxies)) {
+      settings.savedProxies = [];
+    }
+    if (typeof settings.proxyEnabled !== 'boolean') {
+      settings.proxyEnabled = Boolean(settings.proxyUrl && settings.proxyUrl.trim());
+    }
+    // Migrate a legacy standalone proxyUrl into savedProxies on first read so users don't lose it
+    if (settings.savedProxies.length === 0 && settings.proxyUrl && settings.proxyUrl.trim()) {
+      const legacyId = 'proxy_default_legacy';
+      settings.savedProxies = [
+        {
+          id: legacyId,
+          name: 'Default Proxy',
+          url: settings.proxyUrl.trim(),
+          enabled: settings.proxyEnabled,
+          isDefault: true,
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      settings.activeProxyId = settings.proxyEnabled ? legacyId : null;
+    }
+    return settings;
   }
 
   public updateSettings(partial: Partial<AppSettings>): AppSettings {

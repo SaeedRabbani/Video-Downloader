@@ -162,6 +162,7 @@ var IPC_CHANNELS = {
   GET_AVAILABLE_DIRECTORIES: "uvd:get-available-directories",
   GET_SETTINGS: "uvd:get-settings",
   UPDATE_SETTINGS: "uvd:update-settings",
+  CHECK_PUBLIC_IP: "uvd:check-public-ip",
   GET_BINARY_STATUS: "uvd:get-binary-status",
   CHECK_EXTRACTOR_UPDATES: "uvd:check-extractor-updates",
   GET_DIAGNOSTICS: "uvd:get-diagnostics",
@@ -193,6 +194,7 @@ var ALLOWED_INVOKE_CHANNELS = /* @__PURE__ */ new Set([
   IPC_CHANNELS.GET_AVAILABLE_DIRECTORIES,
   IPC_CHANNELS.GET_SETTINGS,
   IPC_CHANNELS.UPDATE_SETTINGS,
+  IPC_CHANNELS.CHECK_PUBLIC_IP,
   IPC_CHANNELS.GET_BINARY_STATUS,
   IPC_CHANNELS.CHECK_EXTRACTOR_UPDATES,
   IPC_CHANNELS.GET_DIAGNOSTICS,
@@ -288,6 +290,58 @@ function validateBulkQueueInput(raw) {
     convertAudioTo
   };
 }
+var PROXY_URL_REGEX = /^(https?|socks4|socks5|socks5h):\/\/[^\s]+$/i;
+function isValidProxyUrl(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || !PROXY_URL_REGEX.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "https:" && proto !== "socks4:" && proto !== "socks5:" && proto !== "socks5h:") {
+      return false;
+    }
+    if (!parsed.hostname) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function maskProxyUrl(raw) {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) {
+      parsed.username = parsed.username ? "***" : "";
+      parsed.password = parsed.password ? "***" : "";
+    }
+    return parsed.toString().replace(/\/$/, "");
+  } catch {
+    return raw.replace(/:\/\/[^/@]+@/, "://***:***@");
+  }
+}
+function resolveEffectiveProxy(settings) {
+  if (!settings) return { url: "", name: null };
+  if (settings.proxyEnabled === false) {
+    return { url: "", name: null };
+  }
+  const list = Array.isArray(settings.savedProxies) ? settings.savedProxies : [];
+  if (settings.activeProxyId) {
+    const active = list.find((p) => p.id === settings.activeProxyId && p.enabled);
+    if (active && isValidProxyUrl(active.url)) {
+      return { url: active.url.trim(), name: active.name };
+    }
+  }
+  const defaultEnabled = list.find((p) => p.isDefault && p.enabled);
+  if (defaultEnabled && isValidProxyUrl(defaultEnabled.url)) {
+    return { url: defaultEnabled.url.trim(), name: defaultEnabled.name };
+  }
+  if (typeof settings.proxyUrl === "string" && settings.proxyUrl.trim()) {
+    const trimmed = settings.proxyUrl.trim();
+    if (isValidProxyUrl(trimmed)) {
+      return { url: trimmed, name: null };
+    }
+  }
+  return { url: "", name: null };
+}
 function validatePartialSettings(raw) {
   if (!raw || typeof raw !== "object") {
     return {};
@@ -333,9 +387,43 @@ function validatePartialSettings(raw) {
   if (typeof input.cookiesFilePath === "string") {
     validated.cookiesFilePath = input.cookiesFilePath.trim();
   }
+  if (typeof input.proxyEnabled === "boolean") {
+    validated.proxyEnabled = input.proxyEnabled;
+  }
+  if (input.activeProxyId === null || typeof input.activeProxyId === "string") {
+    validated.activeProxyId = typeof input.activeProxyId === "string" && input.activeProxyId.trim() ? input.activeProxyId.trim().slice(0, 64) : null;
+  }
+  if (Array.isArray(input.savedProxies)) {
+    const seenIds = /* @__PURE__ */ new Set();
+    const cleanList = input.savedProxies.filter((item) => Boolean(item && typeof item === "object")).map((item, idx) => {
+      const rawUrl = typeof item.url === "string" ? item.url.trim() : "";
+      if (!isValidProxyUrl(rawUrl)) return null;
+      const rawId = typeof item.id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(item.id.trim()) ? item.id.trim() : `proxy_${Date.now()}_${idx}`;
+      if (seenIds.has(rawId)) return null;
+      seenIds.add(rawId);
+      const rawName = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
+      const name = rawName || maskProxyUrl(rawUrl);
+      return {
+        id: rawId,
+        name,
+        url: rawUrl,
+        enabled: item.enabled !== false,
+        isDefault: Boolean(item.isDefault),
+        createdAt: typeof item.createdAt === "string" && item.createdAt.trim() ? item.createdAt.trim() : (/* @__PURE__ */ new Date()).toISOString()
+      };
+    }).filter((p) => p !== null).slice(0, 50);
+    let seenDefault = false;
+    validated.savedProxies = cleanList.map((p) => {
+      if (p.isDefault && !seenDefault) {
+        seenDefault = true;
+        return p;
+      }
+      return p.isDefault ? { ...p, isDefault: false } : p;
+    });
+  }
   if (typeof input.proxyUrl === "string") {
     const trimmedProxy = input.proxyUrl.trim();
-    if (trimmedProxy === "" || /^(https?|socks4|socks5|socks5h):\/\/[^\s]+$/i.test(trimmedProxy)) {
+    if (trimmedProxy === "" || isValidProxyUrl(trimmedProxy)) {
       validated.proxyUrl = trimmedProxy;
     }
   }
@@ -346,6 +434,409 @@ function validatePartialSettings(raw) {
     }
   }
   return validated;
+}
+
+// src/main/services/proxyIpChecker.ts
+var import_node_http = __toESM(require("node:http"), 1);
+var import_node_https = __toESM(require("node:https"), 1);
+var import_node_net = __toESM(require("node:net"), 1);
+var import_node_tls = __toESM(require("node:tls"), 1);
+var IP_LOOKUP_ENDPOINTS = [
+  {
+    url: "https://ipwho.is/",
+    parse: (j) => {
+      const connection = j.connection && typeof j.connection === "object" ? j.connection : null;
+      return {
+        ip: typeof j.ip === "string" ? j.ip : null,
+        country: typeof j.country === "string" ? j.country : null,
+        countryCode: typeof j.country_code === "string" ? j.country_code : null,
+        city: typeof j.city === "string" ? j.city : null,
+        isp: (connection && typeof connection.isp === "string" ? connection.isp : null) || (connection && typeof connection.org === "string" ? connection.org : null) || null
+      };
+    }
+  },
+  {
+    url: "https://api.ipify.org?format=json",
+    parse: (j) => ({
+      ip: typeof j.ip === "string" ? j.ip : null,
+      country: null,
+      countryCode: null,
+      city: null,
+      isp: null
+    })
+  }
+];
+var DEFAULT_TIMEOUT_MS = 1e4;
+function readOnce(socket, maxBytes, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onData = (chunk) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(chunk.subarray(0, maxBytes));
+    };
+    const onErr = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Proxy connection closed unexpectedly."));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Proxy handshake timed out."));
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.removeListener("data", onData);
+      socket.removeListener("error", onErr);
+      socket.removeListener("close", onClose);
+    };
+    socket.once("data", onData);
+    socket.once("error", onErr);
+    socket.once("close", onClose);
+  });
+}
+async function openSocks5Tunnel(proxyUrl, targetHost, targetPort, timeoutMs) {
+  const proxyHost = proxyUrl.hostname;
+  const proxyPort = Number(proxyUrl.port) || 1080;
+  const username = proxyUrl.username ? decodeURIComponent(proxyUrl.username) : "";
+  const password = proxyUrl.password ? decodeURIComponent(proxyUrl.password) : "";
+  const hasAuth = Boolean(username || password);
+  const socket = await new Promise((resolve, reject) => {
+    const s = import_node_net.default.connect({ host: proxyHost, port: proxyPort });
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new Error(`Timed out connecting to SOCKS5 proxy at ${proxyHost}:${proxyPort}.`));
+    }, timeoutMs);
+    s.once("connect", () => {
+      clearTimeout(timer);
+      resolve(s);
+    });
+    s.once("error", (err) => {
+      clearTimeout(timer);
+      reject(new Error(`SOCKS5 proxy connection failed: ${err.message}`));
+    });
+  });
+  try {
+    const methods = hasAuth ? [0, 2] : [0];
+    socket.write(Buffer.from([5, methods.length, ...methods]));
+    const greetResp = await readOnce(socket, 2, timeoutMs);
+    if (greetResp.length < 2 || greetResp[0] !== 5) {
+      throw new Error("Invalid SOCKS5 greeting response.");
+    }
+    const chosenMethod = greetResp[1];
+    if (chosenMethod === 255) {
+      throw new Error("SOCKS5 proxy rejected authentication methods.");
+    }
+    if (chosenMethod === 2) {
+      const userBuf = Buffer.from(username, "utf8");
+      const passBuf = Buffer.from(password, "utf8");
+      if (userBuf.length > 255 || passBuf.length > 255) {
+        throw new Error("SOCKS5 proxy credentials exceed maximum length.");
+      }
+      const authReq = Buffer.concat([
+        Buffer.from([1, userBuf.length]),
+        userBuf,
+        Buffer.from([passBuf.length]),
+        passBuf
+      ]);
+      socket.write(authReq);
+      const authResp = await readOnce(socket, 2, timeoutMs);
+      if (authResp.length < 2 || authResp[1] !== 0) {
+        throw new Error("SOCKS5 proxy authentication failed.");
+      }
+    }
+    const hostBuf = Buffer.from(targetHost, "utf8");
+    const portBuf = Buffer.alloc(2);
+    portBuf.writeUInt16BE(targetPort, 0);
+    const connectReq = Buffer.concat([
+      Buffer.from([5, 1, 0, 3, hostBuf.length]),
+      hostBuf,
+      portBuf
+    ]);
+    socket.write(connectReq);
+    const connectResp = await readOnce(socket, 256, timeoutMs);
+    if (connectResp.length < 2 || connectResp[0] !== 5 || connectResp[1] !== 0) {
+      throw new Error(`SOCKS5 proxy CONNECT failed (code ${connectResp[1] ?? "unknown"}).`);
+    }
+    return socket;
+  } catch (err) {
+    socket.destroy();
+    throw err;
+  }
+}
+async function openHttpConnectTunnel(proxyUrl, targetHost, targetPort, timeoutMs) {
+  const isHttpsProxy = proxyUrl.protocol.toLowerCase() === "https:";
+  const proxyHost = proxyUrl.hostname;
+  const proxyPort = Number(proxyUrl.port) || (isHttpsProxy ? 443 : 80);
+  const headers = {
+    Host: `${targetHost}:${targetPort}`
+  };
+  if (proxyUrl.username || proxyUrl.password) {
+    const creds = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
+    headers["Proxy-Authorization"] = `Basic ${Buffer.from(creds, "utf8").toString("base64")}`;
+  }
+  return new Promise((resolve, reject) => {
+    const requester = isHttpsProxy ? import_node_https.default.request : import_node_http.default.request;
+    const req = requester({
+      host: proxyHost,
+      port: proxyPort,
+      method: "CONNECT",
+      path: `${targetHost}:${targetPort}`,
+      headers,
+      timeout: timeoutMs
+    });
+    req.once("connect", (res, socket) => {
+      if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+        resolve(socket);
+      } else {
+        socket.destroy();
+        reject(new Error(`HTTP proxy rejected CONNECT tunnel (HTTP ${res.statusCode || "error"}).`));
+      }
+    });
+    req.once("timeout", () => {
+      req.destroy();
+      reject(new Error(`Timed out connecting to HTTP proxy at ${proxyHost}:${proxyPort}.`));
+    });
+    req.once("error", (err) => {
+      reject(new Error(`HTTP proxy connection failed: ${err.message}`));
+    });
+    req.end();
+  });
+}
+async function fetchJsonOverSocket(tunnelSocket, targetUrl, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        tlsSocket.destroy();
+        tunnelSocket.destroy();
+        reject(err);
+      } else {
+        tlsSocket.end();
+        resolve(value);
+      }
+    };
+    const timer = setTimeout(() => {
+      finish(new Error("IP lookup request timed out through proxy."));
+    }, timeoutMs);
+    const tlsSocket = import_node_tls.default.connect({
+      socket: tunnelSocket,
+      servername: targetUrl.hostname,
+      rejectUnauthorized: true
+    });
+    tlsSocket.once("error", (err) => finish(err));
+    const pathWithQuery = `${targetUrl.pathname || "/"}${targetUrl.search || ""}`;
+    const reqLines = [
+      `GET ${pathWithQuery} HTTP/1.1`,
+      `Host: ${targetUrl.hostname}`,
+      "User-Agent: Mozilla/5.0 (compatible; DesktopIPCheck/1.0)",
+      "Accept: application/json",
+      "Connection: close",
+      "",
+      ""
+    ];
+    tlsSocket.once("secureConnect", () => {
+      tlsSocket.write(reqLines.join("\r\n"));
+    });
+    const chunks = [];
+    tlsSocket.on("data", (chunk) => {
+      chunks.push(chunk);
+      const total = chunks.reduce((sum, c) => sum + c.length, 0);
+      if (total > 256 * 1024) {
+        finish(new Error("Unexpectedly large response from IP lookup endpoint."));
+      }
+    });
+    tlsSocket.once("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const splitIdx = raw.indexOf("\r\n\r\n");
+        if (splitIdx === -1) {
+          finish(new Error("Malformed HTTP response from IP lookup endpoint."));
+          return;
+        }
+        const headerBlock = raw.slice(0, splitIdx);
+        const statusMatch = headerBlock.match(/^HTTP\/\d\.\d\s+(\d+)/i);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+        if (statusCode < 200 || statusCode >= 300) {
+          finish(new Error(`IP lookup endpoint returned HTTP ${statusCode}.`));
+          return;
+        }
+        let body = raw.slice(splitIdx + 4);
+        if (/transfer-encoding:\s*chunked/i.test(headerBlock)) {
+          body = decodeChunkedBody(body);
+        }
+        const parsed = JSON.parse(body.trim());
+        finish(void 0, parsed);
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error("Failed to parse IP lookup response."));
+      }
+    });
+  });
+}
+function decodeChunkedBody(body) {
+  let out = "";
+  let idx = 0;
+  while (idx < body.length) {
+    const lineEnd = body.indexOf("\r\n", idx);
+    if (lineEnd === -1) break;
+    const sizeHex = body.slice(idx, lineEnd).split(";")[0].trim();
+    const size = parseInt(sizeHex, 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+    idx = lineEnd + 2;
+    out += body.slice(idx, idx + size);
+    idx += size + 2;
+  }
+  return out;
+}
+function fetchJsonDirect(targetUrl, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const req = import_node_https.default.get(
+      {
+        hostname: targetUrl.hostname,
+        port: Number(targetUrl.port) || 443,
+        path: `${targetUrl.pathname || "/"}${targetUrl.search || ""}`,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; DesktopIPCheck/1.0)",
+          Accept: "application/json"
+        },
+        timeout: timeoutMs
+      },
+      (res) => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          reject(new Error(`IP lookup endpoint returned HTTP ${res.statusCode || 0}.`));
+          return;
+        }
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          data += chunk;
+          if (data.length > 256 * 1024) {
+            req.destroy(new Error("Response too large."));
+          }
+        });
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(data));
+          } catch {
+            reject(new Error("Invalid JSON returned by IP lookup service."));
+          }
+        });
+      }
+    );
+    req.once("timeout", () => {
+      req.destroy(new Error("Direct IP check timed out."));
+    });
+    req.once("error", (err) => reject(err));
+  });
+}
+async function checkCurrentPublicIp(options) {
+  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const startedAt = Date.now();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const rawProxy = (options.proxyUrl || "").trim();
+  const viaProxy = Boolean(rawProxy);
+  if (viaProxy && !isValidProxyUrl(rawProxy)) {
+    return {
+      ok: false,
+      ip: null,
+      country: null,
+      countryCode: null,
+      city: null,
+      isp: null,
+      latencyMs: Date.now() - startedAt,
+      viaProxy: true,
+      proxyName: options.proxyName || null,
+      proxyUrlMasked: maskProxyUrl(rawProxy),
+      error: "Invalid proxy URL format. Use http://, https://, socks5://, or socks5h://.",
+      checkedAt
+    };
+  }
+  let parsedProxy = null;
+  if (viaProxy) {
+    parsedProxy = new URL(rawProxy);
+    const proto = parsedProxy.protocol.toLowerCase();
+    if (proto === "socks4:") {
+      return {
+        ok: false,
+        ip: null,
+        country: null,
+        countryCode: null,
+        city: null,
+        isp: null,
+        latencyMs: Date.now() - startedAt,
+        viaProxy: true,
+        proxyName: options.proxyName || null,
+        proxyUrlMasked: maskProxyUrl(rawProxy),
+        error: "SOCKS4 IP verification is not supported. Use HTTP, HTTPS, or SOCKS5.",
+        checkedAt
+      };
+    }
+  }
+  let lastError = "Unable to determine public IP address.";
+  for (const endpoint of IP_LOOKUP_ENDPOINTS) {
+    const targetUrl = new URL(endpoint.url);
+    const targetPort = Number(targetUrl.port) || 443;
+    try {
+      let json;
+      if (parsedProxy) {
+        const proto = parsedProxy.protocol.toLowerCase();
+        const tunnel = proto === "socks5:" || proto === "socks5h:" ? await openSocks5Tunnel(parsedProxy, targetUrl.hostname, targetPort, timeoutMs) : await openHttpConnectTunnel(parsedProxy, targetUrl.hostname, targetPort, timeoutMs);
+        json = await fetchJsonOverSocket(tunnel, targetUrl, timeoutMs);
+      } else {
+        json = await fetchJsonDirect(targetUrl, timeoutMs);
+      }
+      const info = endpoint.parse(json);
+      if (info.ip) {
+        return {
+          ok: true,
+          ip: info.ip,
+          country: info.country,
+          countryCode: info.countryCode,
+          city: info.city,
+          isp: info.isp,
+          latencyMs: Date.now() - startedAt,
+          viaProxy,
+          proxyName: options.proxyName || null,
+          proxyUrlMasked: viaProxy ? maskProxyUrl(rawProxy) : null,
+          error: null,
+          checkedAt
+        };
+      }
+      if (typeof json.message === "string" && json.message.trim()) {
+        lastError = json.message.trim();
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return {
+    ok: false,
+    ip: null,
+    country: null,
+    countryCode: null,
+    city: null,
+    isp: null,
+    latencyMs: Date.now() - startedAt,
+    viaProxy,
+    proxyName: options.proxyName || null,
+    proxyUrlMasked: viaProxy ? maskProxyUrl(rawProxy) : null,
+    error: lastError,
+    checkedAt
+  };
 }
 
 // src/main/ipc/senderValidation.ts
@@ -535,6 +1026,23 @@ function registerElectronIpcHandlers(container, getMainWindow) {
     }
     return container.repositories.updateSettings(validated);
   });
+  handleSecure(IPC_CHANNELS.CHECK_PUBLIC_IP, async (payload) => {
+    const mode = payload?.mode || (payload?.proxyUrl ? "custom" : "active");
+    if (mode === "direct") {
+      return await checkCurrentPublicIp({ proxyUrl: null, proxyName: null });
+    }
+    if (mode === "custom" && payload?.proxyUrl) {
+      return await checkCurrentPublicIp({
+        proxyUrl: payload.proxyUrl,
+        proxyName: payload.proxyName || null
+      });
+    }
+    const active = resolveEffectiveProxy(container.repositories.getSettings());
+    return await checkCurrentPublicIp({
+      proxyUrl: active.url || null,
+      proxyName: active.name
+    });
+  });
   handleSecure(IPC_CHANNELS.GET_BINARY_STATUS, async () => {
     return await container.binaryManager.verifyAllBinaries(true);
   });
@@ -588,7 +1096,7 @@ function registerElectronIpcHandlers(container, getMainWindow) {
 
 // src/main/services/appContainer.ts
 var import_node_fs12 = __toESM(require("node:fs"), 1);
-var import_node_http4 = __toESM(require("node:http"), 1);
+var import_node_http5 = __toESM(require("node:http"), 1);
 var import_node_os2 = __toESM(require("node:os"), 1);
 var import_node_path10 = __toESM(require("node:path"), 1);
 
@@ -785,13 +1293,13 @@ var import_node_events = require("node:events");
 
 // src/main/security/urlValidator.ts
 var import_promises2 = __toESM(require("node:dns/promises"), 1);
-var import_node_net2 = __toESM(require("node:net"), 1);
+var import_node_net3 = __toESM(require("node:net"), 1);
 
 // src/main/security/dohResolver.ts
 var import_promises = __toESM(require("node:dns/promises"), 1);
-var import_node_http = __toESM(require("node:http"), 1);
-var import_node_https = __toESM(require("node:https"), 1);
-var import_node_net = __toESM(require("node:net"), 1);
+var import_node_http2 = __toESM(require("node:http"), 1);
+var import_node_https2 = __toESM(require("node:https"), 1);
+var import_node_net2 = __toESM(require("node:net"), 1);
 var dohCache = /* @__PURE__ */ new Map();
 var DOH_CACHE_TTL_MS = 5 * 60 * 1e3;
 function queryDohEndpoint(urlStr, timeoutMs) {
@@ -803,7 +1311,7 @@ function queryDohEndpoint(urlStr, timeoutMs) {
         resolve(ips);
       }
     };
-    const req = import_node_https.default.get(
+    const req = import_node_https2.default.get(
       urlStr,
       {
         headers: {
@@ -834,7 +1342,7 @@ function queryDohEndpoint(urlStr, timeoutMs) {
             }
             const ips = parsed.Answer.filter(
               (ans) => (ans.type === 1 || ans.type === 28) && typeof ans.data === "string"
-            ).map((ans) => ans.data.trim()).filter((ip) => import_node_net.default.isIP(ip) !== 0);
+            ).map((ans) => ans.data.trim()).filter((ip) => import_node_net2.default.isIP(ip) !== 0);
             finish(ips);
           } catch {
             finish([]);
@@ -853,7 +1361,7 @@ function queryDohEndpoint(urlStr, timeoutMs) {
 }
 async function resolveHostViaDoh(hostname, timeoutMs = 4e3) {
   const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!normalized || import_node_net.default.isIP(normalized) !== 0) {
+  if (!normalized || import_node_net2.default.isIP(normalized) !== 0) {
     return normalized ? [normalized] : [];
   }
   const cached = dohCache.get(normalized);
@@ -883,7 +1391,7 @@ async function resolveHostViaDoh(hostname, timeoutMs = 4e3) {
 }
 async function resolveCleanPublicIp(hostname, forceDoh = false) {
   const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (import_node_net.default.isIP(cleanHost) !== 0) {
+  if (import_node_net2.default.isIP(cleanHost) !== 0) {
     return isPrivateOrReservedIp(cleanHost) ? null : cleanHost;
   }
   const isFrequentlyPoisonedDomain = cleanHost.includes("bilibili.tv") || cleanHost.includes("bilibili.com") || cleanHost.includes("b23.tv") || cleanHost.includes("bilivideo.com") || cleanHost.includes("bstarstatic.com") || cleanHost.includes("hdslb.com");
@@ -912,7 +1420,7 @@ var LocalDohProxyServer = class {
     if (this.proxyUrl) return this.proxyUrl;
     if (this.startingPromise) return this.startingPromise;
     this.startingPromise = new Promise((resolve) => {
-      const srv = import_node_http.default.createServer(async (req, res) => {
+      const srv = import_node_http2.default.createServer(async (req, res) => {
         try {
           if (!req.url) {
             res.writeHead(400);
@@ -927,7 +1435,7 @@ var LocalDohProxyServer = class {
             res.end(`DoH proxy could not resolve a safe public IP for ${parsed.hostname}`);
             return;
           }
-          const proxyReq = import_node_http.default.request(
+          const proxyReq = import_node_http2.default.request(
             {
               host: targetIp,
               port,
@@ -969,7 +1477,7 @@ var LocalDohProxyServer = class {
             clientSocket.destroy();
             return;
           }
-          const serverSocket = import_node_net.default.connect(port, targetIp, () => {
+          const serverSocket = import_node_net2.default.connect(port, targetIp, () => {
             clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
             if (head && head.length > 0) {
               serverSocket.write(head);
@@ -1037,11 +1545,11 @@ function isPrivateOrReservedIp(ip) {
   const normalized = ip.replace(/^\[|\]$/g, "").toLowerCase();
   if (normalized.startsWith("::ffff:")) {
     const mappedV4 = normalized.slice("::ffff:".length);
-    if (import_node_net2.default.isIPv4(mappedV4)) {
+    if (import_node_net3.default.isIPv4(mappedV4)) {
       return isPrivateOrReservedIp(mappedV4);
     }
   }
-  if (import_node_net2.default.isIPv4(normalized)) {
+  if (import_node_net3.default.isIPv4(normalized)) {
     const parts = normalized.split(".").map(Number);
     const [a, b] = parts;
     if (a === 0) return true;
@@ -1054,7 +1562,7 @@ function isPrivateOrReservedIp(ip) {
     if (a >= 224) return true;
     return false;
   }
-  if (import_node_net2.default.isIPv6(normalized)) {
+  if (import_node_net3.default.isIPv6(normalized)) {
     if (normalized === "::1" || normalized === "::") return true;
     if (normalized.startsWith("fe80:")) return true;
     if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true;
@@ -1109,7 +1617,7 @@ function validateMediaUrlSync(rawUrl, options) {
     );
   }
   const bareIp = hostname.replace(/^\[|\]$/g, "");
-  if (import_node_net2.default.isIP(bareIp) !== 0) {
+  if (import_node_net3.default.isIP(bareIp) !== 0) {
     if (isPrivateOrReservedIp(bareIp)) {
       throw new AppError(
         "INVALID_URL" /* INVALID_URL */,
@@ -1128,7 +1636,7 @@ async function validateMediaUrl(rawUrl, options) {
   if (options?.allowAuthorizedLocalTestServerPort && (hostname === "127.0.0.1" || hostname === "localhost") && parsed.port === String(options.allowAuthorizedLocalTestServerPort) && parsed.pathname.startsWith("/local-media/")) {
     return parsed;
   }
-  if (options?.resolveDns !== false && import_node_net2.default.isIP(hostname.replace(/^\[|\]$/g, "")) === 0) {
+  if (options?.resolveDns !== false && import_node_net3.default.isIP(hostname.replace(/^\[|\]$/g, "")) === 0) {
     try {
       const records = await import_promises2.default.lookup(hostname, { all: true });
       const hasPrivateOrReserved = records.some((rec) => isPrivateOrReservedIp(rec.address));
@@ -1976,6 +2484,9 @@ var StorageRepositories = class {
       overwriteExistingFiles: false,
       cookiesFromBrowser: "auto",
       cookiesFilePath: "",
+      proxyEnabled: false,
+      activeProxyId: null,
+      savedProxies: [],
       proxyUrl: "",
       geoBypassCountry: "auto"
     };
@@ -1989,7 +2500,28 @@ var StorageRepositories = class {
       } catch {
       }
     }
-    return merged;
+    const settings = merged;
+    if (!Array.isArray(settings.savedProxies)) {
+      settings.savedProxies = [];
+    }
+    if (typeof settings.proxyEnabled !== "boolean") {
+      settings.proxyEnabled = Boolean(settings.proxyUrl && settings.proxyUrl.trim());
+    }
+    if (settings.savedProxies.length === 0 && settings.proxyUrl && settings.proxyUrl.trim()) {
+      const legacyId = "proxy_default_legacy";
+      settings.savedProxies = [
+        {
+          id: legacyId,
+          name: "Default Proxy",
+          url: settings.proxyUrl.trim(),
+          enabled: settings.proxyEnabled,
+          isDefault: true,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        }
+      ];
+      settings.activeProxyId = settings.proxyEnabled ? legacyId : null;
+    }
+    return settings;
   }
   updateSettings(partial) {
     const current = this.getSettings();
@@ -2185,7 +2717,7 @@ var StorageRepositories = class {
 // src/main/services/binaryManager.ts
 var import_node_child_process = require("node:child_process");
 var import_node_fs6 = __toESM(require("node:fs"), 1);
-var import_node_https2 = __toESM(require("node:https"), 1);
+var import_node_https3 = __toESM(require("node:https"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
 var import_node_path5 = __toESM(require("node:path"), 1);
 var import_node_util = require("node:util");
@@ -2352,7 +2884,7 @@ var BinaryManager = class {
   }
   downloadFileWithRedirects(url, destPath, maxRedirects) {
     return new Promise((resolve, reject) => {
-      import_node_https2.default.get(url, { timeout: 2e4 }, (res) => {
+      import_node_https3.default.get(url, { timeout: 2e4 }, (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
           if (maxRedirects <= 0) {
@@ -2414,8 +2946,8 @@ var BinaryManager = class {
 
 // src/main/services/directHttpExtractor.ts
 var import_node_fs7 = __toESM(require("node:fs"), 1);
-var import_node_http2 = __toESM(require("node:http"), 1);
-var import_node_https3 = __toESM(require("node:https"), 1);
+var import_node_http3 = __toESM(require("node:http"), 1);
+var import_node_https4 = __toESM(require("node:https"), 1);
 var import_node_path6 = __toESM(require("node:path"), 1);
 var DIRECT_MEDIA_EXTENSIONS = /* @__PURE__ */ new Set([
   ".mp4",
@@ -2750,7 +3282,7 @@ var DirectHttpExtractor = class {
   }
   async fetchBufferWithRedirectGuard(targetUrl, maxRedirects) {
     const parsed = await validateMediaUrl(targetUrl, this.urlValidationOptions);
-    const client = parsed.protocol === "https:" ? import_node_https3.default : import_node_http2.default;
+    const client = parsed.protocol === "https:" ? import_node_https4.default : import_node_http3.default;
     return new Promise((resolve, reject) => {
       const req = client.get(parsed, { timeout: 12e3 }, (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
@@ -2786,7 +3318,7 @@ var DirectHttpExtractor = class {
       throw new AppError("CANCELLED_DOWNLOAD" /* CANCELLED_DOWNLOAD */);
     }
     const parsed = await validateMediaUrl(targetUrl, this.urlValidationOptions);
-    const client = parsed.protocol === "https:" ? import_node_https3.default : import_node_http2.default;
+    const client = parsed.protocol === "https:" ? import_node_https4.default : import_node_http3.default;
     const existingBytes = import_node_fs7.default.existsSync(destFilePath) && import_node_fs7.default.statSync(destFilePath).isFile() ? import_node_fs7.default.statSync(destFilePath).size : 0;
     const headers = {};
     if (existingBytes > 0) {
@@ -2885,8 +3417,8 @@ var DirectHttpExtractor = class {
 // src/main/services/hlsDashExtractor.ts
 var import_node_child_process2 = require("node:child_process");
 var import_node_fs8 = __toESM(require("node:fs"), 1);
-var import_node_http3 = __toESM(require("node:http"), 1);
-var import_node_https4 = __toESM(require("node:https"), 1);
+var import_node_http4 = __toESM(require("node:http"), 1);
+var import_node_https5 = __toESM(require("node:https"), 1);
 var import_node_path7 = __toESM(require("node:path"), 1);
 function parseHlsMasterPlaylist(playlistText) {
   const lines = playlistText.split(/\r?\n/).map((l) => l.trim());
@@ -3121,7 +3653,7 @@ var HlsDashExtractor = class {
   }
   fetchText(url) {
     const parsed = new URL(url);
-    const client = parsed.protocol === "https:" ? import_node_https4.default : import_node_http3.default;
+    const client = parsed.protocol === "https:" ? import_node_https5.default : import_node_http4.default;
     return new Promise((resolve, reject) => {
       client.get(parsed, { timeout: 1e4 }, (res) => {
         if (res.statusCode !== 200) {
@@ -3820,7 +4352,8 @@ var YtDlpExtractor = class {
   }
   getNetworkAndSiteArgs(url, settings, overrideProxyUrl) {
     const args = [];
-    const effectiveProxy = settings?.proxyUrl && settings.proxyUrl.trim() ? settings.proxyUrl.trim() : overrideProxyUrl || "";
+    const resolvedUserProxy = resolveEffectiveProxy(settings);
+    const effectiveProxy = resolvedUserProxy.url || overrideProxyUrl || "";
     if (effectiveProxy) {
       args.push("--proxy", effectiveProxy);
     }
@@ -3949,7 +4482,7 @@ var YtDlpExtractor = class {
     let winningAuthArgs = this.getInitialCookieArgs(settings);
     let winningProxyUrl = null;
     let authDiagnosticNote = null;
-    const hasUserProxy = Boolean(settings?.proxyUrl && settings.proxyUrl.trim());
+    const hasUserProxy = Boolean(resolveEffectiveProxy(settings).url);
     if (!hasUserProxy && await this.isHostDnsPoisonedOrFiltered(url)) {
       winningProxyUrl = await sharedLocalDohProxy.ensureStarted();
       if (winningProxyUrl) {
@@ -4356,7 +4889,7 @@ var AppBackendContainer = class {
   }
   async startEmbeddedLocalMediaServer() {
     if (this.embeddedServer) return;
-    const server = import_node_http4.default.createServer((req, res) => {
+    const server = import_node_http5.default.createServer((req, res) => {
       if (!req.url || !req.url.startsWith("/local-media/")) {
         res.writeHead(404);
         res.end("Not found");

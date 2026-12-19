@@ -447,7 +447,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
             <div className="mt-0.5 flex items-center gap-2 text-[11px] text-emerald-600 dark:text-emerald-400">
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
-                {analysis.formats.length} yt-dlp formats available · Resolutions:{' '}
+                {analysis.formats.length} formats available · Resolutions:{' '}
                 {analysis.availableResolutions.join(', ') || 'Audio'}
               </span>
             </div>
@@ -564,7 +564,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
               htmlFor="codec-select"
               className="block text-[11px] font-medium text-slate-600 dark:text-slate-400"
             >
-              Preferred Codec (yt-dlp)
+              Preferred Codec
             </label>
             <select
               id="codec-select"
@@ -634,7 +634,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
               htmlFor="audio-convert-select"
               className="block text-[11px] font-medium text-slate-600 dark:text-slate-400"
             >
-              FFmpeg Audio Extraction
+              Audio Extraction
             </label>
             <select
               id="audio-convert-select"

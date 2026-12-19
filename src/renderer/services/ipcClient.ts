@@ -10,6 +10,8 @@ import {
   FormatSelectionRequest,
   HistoryRecord,
   MediaAnalysisResult,
+  PublicIpCheckRequest,
+  PublicIpCheckResult,
   SampleTestSource,
 } from '../../shared/types';
 
@@ -223,6 +225,20 @@ class DualModeIpcClient implements ElectronPreloadApi {
     return apiRequest<AppSettings>('/api/settings', {
       method: 'POST',
       body: JSON.stringify(partial),
+    });
+  }
+
+  public async checkPublicIp(request?: PublicIpCheckRequest): Promise<PublicIpCheckResult> {
+    if (this.nativeBridge) {
+      try {
+        return await this.nativeBridge.checkPublicIp(request);
+      } catch (err) {
+        this.unwrapElectronError(err);
+      }
+    }
+    return apiRequest<PublicIpCheckResult>('/api/proxy/check-ip', {
+      method: 'POST',
+      body: JSON.stringify(request || {}),
     });
   }
 

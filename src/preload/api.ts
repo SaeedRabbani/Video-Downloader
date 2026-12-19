@@ -9,6 +9,8 @@ import {
   FormatSelectionRequest,
   HistoryRecord,
   MediaAnalysisResult,
+  PublicIpCheckRequest,
+  PublicIpCheckResult,
   SampleTestSource,
 } from '../shared/types';
 
@@ -33,6 +35,7 @@ export interface ElectronPreloadApi {
   getAvailableDirectories(): Promise<string[]>;
   getSettings(): Promise<AppSettings>;
   updateSettings(partial: Partial<AppSettings>): Promise<AppSettings>;
+  checkPublicIp(request?: PublicIpCheckRequest): Promise<PublicIpCheckResult>;
   getBinaryStatus(): Promise<BinaryStatusReport>;
   checkExtractorUpdates(): Promise<{ currentVersion: string | null; statusMessage: string; upToDate: boolean }>;
   getDiagnostics(): Promise<DiagnosticEntry[]>;
